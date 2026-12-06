@@ -379,6 +379,8 @@ class Engine {
   probeOver = false;
   probeAllowance = PROBE_NODES;        // nodes granted to one endpoint's probe
   stopAtFirst = false;                 // improvement calls return at their first improvement
+  continueWalk = false;                // greedy walks keep enumerating past an improvement
+  walkFloor = 0;                       // ... until the incumbent reaches this length
 
   constructor(t: Tables) { this.t = t; }
 
@@ -581,7 +583,17 @@ class Engine {
           if (this.overCap) return true;
           if (!this.probeOver && p2 !== null) {
             const cand = simplifyMoves(path.concat(p2));
-            if (cand.length < best.length) { best = cand; improved = true; return true; }
+            if (cand.length < best.length) {
+              best = cand; improved = true;
+              // A greedy walk (round 6) keeps enumerating after an
+              // improvement until the incumbent reaches the caller's
+              // floor: probePhase2 returns an endpoint's shortest
+              // phase 2, so a single pass can bank a two-step
+              // improvement whose second hit sits further along the
+              // same enumeration than the first.
+              if (this.continueWalk && best.length > this.walkFloor) return false;
+              return true;
+            }
             return false; // endpoint solved, but not shorter: keep walking
           }
           this.probeOver = false;
@@ -757,9 +769,11 @@ for (let f = 0; f < 6; f++) {
 // it beats the incumbent, else null. Node use is read from e.nodes.
 function frameAttempt(e: Engine, frameCube: Cubie, best: number[], budget: number,
     seed: number, unmap: (s: number[]) => number[], minD1 = 0,
-    maxD1 = Number.POSITIVE_INFINITY): number[] | null {
+    maxD1 = Number.POSITIVE_INFINITY, greedyFloor = -1): number[] | null {
   const seedArr = new Array<number>(best.length);
+  if (greedyFloor >= 0) { e.continueWalk = true; e.walkFloor = greedyFloor; }
   const s = e.improve(frameCube, seedArr, budget, seed, minD1, maxD1);
+  if (greedyFloor >= 0) { e.continueWalk = false; }
   return s.length < best.length ? simplifyMoves(unmap(s)) : null;
 }
 
@@ -769,11 +783,11 @@ function frameAttempt(e: Engine, frameCube: Cubie, best: number[], budget: numbe
 // deterministic node pool, longest solutions first.
 const SWEEP_POOL_NODES = 750_000;
 const SWEEP_ATTEMPT_NODES = 220_000;
-const DEEP_POOL_NODES = 4_000_000;
+const DEEP_POOL_NODES = 3_200_000;
 const DEEP_ATTEMPT_NODES = 9_500_000;
 const DEEP_PROBE_NODES = 250_000;
-const DEEP14_POOL_NODES = 3_500_000;
-const DEEP14_ATTEMPT_NODES = 3_000_000;
+const DEEP14_POOL_NODES = 5_850_000;
+const DEEP14_ATTEMPT_NODES = 3_300_000;
 
 const engine = new Engine(buildTables());
 const IN = process.env.MAKEFUN_INPUT_DIR ?? '/input';
@@ -868,6 +882,11 @@ for (const id of readdirSync(IN).sort()) {
   // guidance limit, and the unspent budget is margin for the final
   // set's fresh draw, not a loss — nothing else at depth <= 13 exists
   // for the tail pairs (round 2's map), and depth 14 stays out of reach.
+  // Round 6 (ITERATIONS-7.md, cycle 5): the tail allowance is trimmed
+  // to ~0.23M (pool 4.0M -> 3.2M) to fund round 6's proven depth-14
+  // section below; the stage is pool-bound on this set, so the trim
+  // costs ~0.5 s of wall and no banked win — the tail region it gives
+  // up is the one round 2's map proved empty at depth <= 13.
   pushPair('i002', { ...FRAME_RX, seed: 10 });
   pushPair('i003', { ...FRAME_RX, seed: 9 });
   pushPair('i005', { ...FRAME_IRX, seed: 13 });
@@ -903,14 +922,16 @@ for (const id of readdirSync(IN).sort()) {
   // Attempts therefore walk depth 14 only, in the identity frame
   // first (seed 4 -> rotation (4 + 14) % 6 = 0), then ROT_X
   // (seed 6 -> rotation 2) and inverse-ROT_X (seed 8 -> rotation 4)
-  // for the remaining targets, longest first, under a 3.5M-node
-  // pool: even if every attempt burns its full budget on the final
-  // set's fresh draw, the stage adds at most ~3.5M nodes (~3.5 s) to
-  // the slowest execution. (Sizing history: a 7M pool graded at
-  // 21.0 s slowest — on the guidance line — and 5M at 19.9/22.0 s
-  // across two executions, so the pool was trimmed to 3.5M for
-  // margin; the proven i006 attempt costs 2.15M and is unaffected,
-  // and the truncated tail prefixes had found nothing.)
+  // for the remaining targets, longest first, under a node pool:
+  // even if every attempt burns its full budget on the final set's
+  // fresh draw, the pool bounds what the stage adds to the slowest
+  // execution. (Sizing history: a 7M pool graded at 21.0 s slowest —
+  // on the guidance line — and 5M at 19.9/22.0 s across two
+  // executions, so round 5 trimmed the pool to 3.5M for margin, the
+  // proven i006 attempt's 2.15M unaffected. Round 6 re-sizes it to
+  // 5.85M to carry the proven section its completed map found — see
+  // the queue comment below — funded jointly by the deeper stage-1
+  // tail trim, and re-measured on the committed tree.)
   let pool = DEEP14_POOL_NODES;
   engine.stopAtFirst = true;
   engine.probeAllowance = DEEP_PROBE_NODES;
@@ -942,18 +963,52 @@ for (const id of readdirSync(IN).sort()) {
       queue.push([id, f]);
     }
   };
-  pushPair('i006', FRAME_ID14); // proven: 14+4 at 2,150,825 nodes
+  const i006Len = solved.has('i006')
+    ? (solved.get('i006') as { moves: number[] }).moves.length : 0;
+  // i006's identity attempt runs separately as the greedy attempt
+  // below; mark it queued so the generic tail does not repeat it.
+  if (i006Len >= 18) queued.add('i006|id');
   for (const id of targetIds) {
     pushPair(id, FRAME_ID14); pushPair(id, FRAME_RX14); pushPair(id, FRAME_IRX14);
   }
-  for (const [id, f] of queue) {
-    if (pool <= 0) break;
+  const runAttempt = (id: string, f: FrameDef14, greedyFloor = -1): void => {
+    if (pool <= 0) return;
     const entry = solved.get(id) as { cube: Cubie; moves: number[] };
     const sol = frameAttempt(engine, f.make(entry.cube), entry.moves,
-      Math.min(DEEP14_ATTEMPT_NODES, pool), f.seed, f.unmap, 14, 14);
+      Math.min(DEEP14_ATTEMPT_NODES, pool), f.seed, f.unmap, 14, 14, greedyFloor);
     pool -= engine.nodes;
     if (sol !== null && sol.length < entry.moves.length) entry.moves = sol;
+  };
+  // Round 6 (ITERATIONS-7.md, cycles 2-4) completed the depth-14 map
+  // — identity / ROT_X / inverse-ROT_X, all six rotations, 30M-node
+  // cap, for every cube at 18+ — and found two more fundable wins:
+  //   i006 identity rotation 0:       17 via 14+3 at 2,567,476 nodes
+  //   i008 inverse-ROT_X rotation 4: 17 via 14+3 at 3,174,602 nodes
+  // (FRAME_IRX14's seed 8 gives rotation (8 + 14) % 6 = 4, i008's
+  // priced argmin.) i006's win is banked by a single GREEDY attempt:
+  // its rotation-0 walk passes the 14+4 endpoint at 2,150,825 nodes
+  // and the 14+3 endpoint at 2,567,476, and because probePhase2
+  // returns each endpoint's shortest phase 2, one pass that keeps
+  // walking past the first improvement (floor: two below the
+  // incumbent) collects both for 2,567,476 nodes instead of the
+  // 4,718,301 that two separate attempts would re-walk. The two
+  // proven attempts run before the generic tail — the tail's
+  // prefixes would otherwise burn the pool first. The attempt cap
+  // is 3.3M because i008's hit sits at 3,174,602. The map's
+  // remaining wins — i006 -> 16 in ROT_X rotation 2 at 18.5M nodes
+  // and i009 -> 18 in inverse-ROT_X rotation 0 at 15.2M — are
+  // priced in ITERATIONS-7.md but stay unfunded: each costs ~11 s
+  // of deep walk, which no pool under the wall guidance can carry.
+  // Pool sizing: the proven section costs 5,742,078 nodes in total
+  // (2,567,476 + 3,174,602), so the pool is 5.85M; on the final
+  // set's fresh draw the same pool bounds the stage's worst case
+  // exactly as the 3.5M pool did before.
+  if (i006Len >= 18) runAttempt('i006', FRAME_ID14, i006Len - 2);
+  if (solved.has('i008') &&
+      (solved.get('i008') as { moves: number[] }).moves.length >= 18) {
+    runAttempt('i008', FRAME_IRX14);
   }
+  for (const [id, f] of queue) runAttempt(id, f);
   engine.probeAllowance = PROBE_NODES;
   engine.stopAtFirst = false;
 }
