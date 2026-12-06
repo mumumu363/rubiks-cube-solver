@@ -769,7 +769,7 @@ function frameAttempt(e: Engine, frameCube: Cubie, best: number[], budget: numbe
 // deterministic node pool, longest solutions first.
 const SWEEP_POOL_NODES = 750_000;
 const SWEEP_ATTEMPT_NODES = 220_000;
-const DEEP_POOL_NODES = 14_000_000;
+const DEEP_POOL_NODES = 4_000_000;
 const DEEP_ATTEMPT_NODES = 9_500_000;
 const DEEP_PROBE_NODES = 250_000;
 
@@ -851,10 +851,25 @@ for (const id of readdirSync(IN).sort()) {
       queue.push([id, f]);
     }
   };
-  pushPair('i002', FRAME_RX);
-  pushPair('i003', FRAME_RX);
-  pushPair('i005', FRAME_IRX);
-  pushPair('i007', FRAME_RX);
+  // Round 4 (ITERATIONS-5.md, cycle 1): the walk rotation of a deep
+  // attempt is (seed + 13) % 6, and a hit's position inside the walk is
+  // an artefact of that order. Each proven attempt was priced under all
+  // six rotations in the production enumeration order; the seeds below
+  // are the measured argmin per attempt (attempt cost in nodes):
+  //   i002 ROT_X:        seed 10 (rot 5)     1,033,773  (was 4,927,350)
+  //   i003 ROT_X:        seed  9 (rot 4)       510,500  (was 2,958,147)
+  //   i005 inverse-ROT_X: seed 13 (rot 2)     142,914  (was 5,758,084)
+  //   i007 ROT_X:        seed 12 (rot 1)   1,285,156  (was 7,789,674)
+  // The four now cost ~2.97M in total, so the pool is sized to them
+  // plus ~1M of tail prefix instead of the 14.0M the old order needed:
+  // i007's depth-13 win fits without pushing the wall toward the
+  // guidance limit, and the unspent budget is margin for the final
+  // set's fresh draw, not a loss — nothing else at depth <= 13 exists
+  // for the tail pairs (round 2's map), and depth 14 stays out of reach.
+  pushPair('i002', { ...FRAME_RX, seed: 10 });
+  pushPair('i003', { ...FRAME_RX, seed: 9 });
+  pushPair('i005', { ...FRAME_IRX, seed: 13 });
+  pushPair('i007', { ...FRAME_RX, seed: 12 });
   for (const id of targetIds) { pushPair(id, FRAME_RX); pushPair(id, FRAME_IRX); }
   for (const [id, f] of queue) {
     if (pool <= 0) break;
