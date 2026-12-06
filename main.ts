@@ -225,7 +225,29 @@ type Tables = {
   cornMove: Uint16Array; edgeMove: Uint16Array; slicePermMove: Uint16Array;
   pruneTS: Uint8Array; pruneFS: Uint8Array; pruneTF: Uint8Array;
   pruneCS: Uint8Array; pruneES: Uint8Array;
+  pruneTSMove: Uint8Array; pruneFSMove: Uint8Array; pruneTFMove: Uint8Array;
+  pruneCSMove: Uint8Array; pruneESMove: Uint8Array;
 };
+
+// For a pair-coordinate pruning table, precompute the table value of every
+// child: pruneMove[(a*sizeB + b)*nMoves + m] = prune[moveA[a,m]*sizeB + moveB[b,m]].
+// The search's parent loop can then reject a child with one lookup instead of
+// recursing into it and re-deriving the value there.
+function buildPruneMove(prune: Uint8Array, sizeA: number, sizeB: number,
+    moveA: Uint16Array, moveB: Uint16Array, nMoves: number): Uint8Array {
+  const out = new Uint8Array(sizeA * sizeB * nMoves);
+  for (let a = 0; a < sizeA; a++) {
+    const aBase = a * nMoves;
+    for (let b = 0; b < sizeB; b++) {
+      const bBase = b * nMoves;
+      let o = (a * sizeB + b) * nMoves;
+      for (let m = 0; m < nMoves; m++) {
+        out[o + m] = prune[moveA[aBase + m] * sizeB + moveB[bBase + m]];
+      }
+    }
+  }
+  return out;
+}
 
 // For each value of one coordinate, where each move in `moves` takes it.
 function buildMoveTable(size: number, make: (v: number) => Cubie,
@@ -283,13 +305,21 @@ function buildTables(): Tables {
   const slicePermMove = buildMoveTable(24,
     (r) => { const c = solvedCubie(); c.ep = [0, 1, 2, 3, 4, 5, 6, 7].concat(permFromRank(r, 4, 8)); return c; },
     (c) => permRank(c.ep.slice(8, 12).map((x) => x - 8), 4), P2_MOVES);
+  const pruneTS = buildPrune(2187, 495, twistMove, sliceMove, 18, 0, SLICE_HOME);
+  const pruneFS = buildPrune(2048, 495, flipMove, sliceMove, 18, 0, SLICE_HOME);
+  const pruneTF = buildPrune(2187, 2048, twistMove, flipMove, 18);
+  const pruneCS = buildPrune(40320, 24, cornMove, slicePermMove, 10);
+  const pruneES = buildPrune(40320, 24, edgeMove, slicePermMove, 10);
   return {
     twistMove, flipMove, sliceMove, cornMove, edgeMove, slicePermMove,
-    pruneTS: buildPrune(2187, 495, twistMove, sliceMove, 18, 0, SLICE_HOME),
-    pruneFS: buildPrune(2048, 495, flipMove, sliceMove, 18, 0, SLICE_HOME),
-    pruneTF: buildPrune(2187, 2048, twistMove, flipMove, 18),
-    pruneCS: buildPrune(40320, 24, cornMove, slicePermMove, 10),
-    pruneES: buildPrune(40320, 24, edgeMove, slicePermMove, 10),
+    pruneTS, pruneFS,
+    pruneTF,
+    pruneCS, pruneES,
+    pruneTSMove: buildPruneMove(pruneTS, 2187, 495, twistMove, sliceMove, 18),
+    pruneFSMove: buildPruneMove(pruneFS, 2048, 495, flipMove, sliceMove, 18),
+    pruneTFMove: buildPruneMove(pruneTF, 2187, 2048, twistMove, flipMove, 18),
+    pruneCSMove: buildPruneMove(pruneCS, 40320, 24, cornMove, slicePermMove, 10),
+    pruneESMove: buildPruneMove(pruneES, 40320, 24, edgeMove, slicePermMove, 10),
   };
 }
 
@@ -326,6 +356,7 @@ class Engine {
   overCap = false;                // cap hit: the call must stop, not just this branch
   probeCap = Number.POSITIVE_INFINITY; // per-endpoint node allowance inside improve()
   probeOver = false;
+  probeAllowance = PROBE_NODES;        // nodes granted to one endpoint's probe
 
   constructor(t: Tables) { this.t = t; }
 
@@ -354,27 +385,40 @@ class Engine {
     const path: number[] = [];
     let stopped = false;
     const t = this.t;
-    const dfs = (tw: number, fl: number, sl: number, rem: number, prevFace: number): void => {
+    const pTS = t.pruneTS, pFS = t.pruneFS, pTF = t.pruneTF;
+    const pTSM = t.pruneTSMove, pFSM = t.pruneFSMove, pTFM = t.pruneTFMove;
+    const twM = t.twistMove, flM = t.flipMove, slM = t.sliceMove;
+    const dfs = (tw: number, fl: number, sl: number, rem: number, prevFace: number,
+        tsV: number, fsV: number, tfV: number): void => {
       if (stopped || this.overCap) return;
       if (rem === 0) {
         if (tw === 0 && fl === 0 && sl === SLICE_HOME && visit(path)) stopped = true;
         return;
       }
-      if (this.h1(tw, fl, sl) > rem) return;
+      if (tsV > rem || fsV > rem || tfV > rem) return;
       if (++this.nodes > this.cap) { this.overCap = true; return; }
       const twB = tw * 18, flB = fl * 18, slB = sl * 18;
+      const tsBase = (tw * 495 + sl) * 18, fsBase = (fl * 495 + sl) * 18;
+      const tfBase = (tw * 2048 + fl) * 18;
+      const lim = rem - 1;
       for (let oi = 0; oi < 18; oi++) {
         const m = moveOrder[oi];
         const face = (m / 3) | 0;
         if (face === prevFace) continue;
         if (prevFace >= 0 && opposite(face) === prevFace && face < prevFace) continue;
+        const tsC = pTSM[tsBase + m];
+        if (tsC > lim) continue;
+        const fsC = pFSM[fsBase + m];
+        if (fsC > lim) continue;
+        const tfC = pTFM[tfBase + m];
+        if (tfC > lim) continue;
         path.push(m);
-        dfs(t.twistMove[twB + m], t.flipMove[flB + m], t.sliceMove[slB + m], rem - 1, face);
+        dfs(twM[twB + m], flM[flB + m], slM[slB + m], lim, face, tsC, fsC, tfC);
         path.pop();
         if (stopped || this.overCap) return;
       }
     };
-    dfs(tw, fl, sl, depth, -1);
+    dfs(tw, fl, sl, depth, -1, pTS[tw * 495 + sl], pFS[fl * 495 + sl], pTF[tw * 2048 + fl]);
     return stopped;
   }
 
@@ -384,27 +428,37 @@ class Engine {
     const path: number[] = [];
     let found: number[] | null = null;
     const t = this.t;
-    const dfs = (cn: number, ed: number, sp: number, rem: number, prevFace: number): void => {
+    const pCS = t.pruneCS, pES = t.pruneES;
+    const pCSM = t.pruneCSMove, pESM = t.pruneESMove;
+    const cnM = t.cornMove, edM = t.edgeMove, spM = t.slicePermMove;
+    const dfs = (cn: number, ed: number, sp: number, rem: number, prevFace: number,
+        csV: number, esV: number): void => {
       if (found !== null || this.overCap || this.probeOver) return;
       if (rem === 0) {
         if (cn === 0 && ed === 0 && sp === 0) found = path.slice();
         return;
       }
-      if (this.h2(cn, ed, sp) > rem) return;
+      if (csV > rem || esV > rem) return;
       if (++this.nodes > this.cap) { this.overCap = true; return; }
       if (this.nodes > this.probeCap) { this.probeOver = true; return; }
       const cnB = cn * 10, edB = ed * 10, spB = sp * 10;
+      const csBase = (cn * 24 + sp) * 10, esBase = (ed * 24 + sp) * 10;
+      const lim = rem - 1;
       for (let mi = 0; mi < 10; mi++) {
         const face = P2_FACE[mi];
         if (face === prevFace) continue;
         if (prevFace >= 0 && opposite(face) === prevFace && face < prevFace) continue;
+        const csC = pCSM[csBase + mi];
+        if (csC > lim) continue;
+        const esC = pESM[esBase + mi];
+        if (esC > lim) continue;
         path.push(P2_MOVES[mi]);
-        dfs(t.cornMove[cnB + mi], t.edgeMove[edB + mi], t.slicePermMove[spB + mi], rem - 1, face);
+        dfs(cnM[cnB + mi], edM[edB + mi], spM[spB + mi], lim, face, csC, esC);
         path.pop();
         if (found !== null || this.overCap || this.probeOver) return;
       }
     };
-    dfs(corn, edge, slp, depth, -1);
+    dfs(corn, edge, slp, depth, -1, pCS[corn * 24 + slp], pES[edge * 24 + slp]);
     return found;
   }
 
@@ -499,7 +553,7 @@ class Engine {
           if (seen.has(key) && (seen.get(key) as number) <= d1) return false;
           seen.set(key, d1);
           if (d1 + this.h2(corn, edge, slp) > cap) return false;
-          this.probeCap = this.nodes + PROBE_NODES;
+          this.probeCap = this.nodes + this.probeAllowance;
           this.probeOver = false;
           const p2 = this.probePhase2(corn, edge, slp, cap - d1);
           this.probeCap = Number.POSITIVE_INFINITY;
@@ -692,6 +746,9 @@ function frameAttempt(e: Engine, frameCube: Cubie, best: number[], budget: numbe
 // deterministic node pool, longest solutions first.
 const SWEEP_POOL_NODES = 2_200_000;
 const SWEEP_ATTEMPT_NODES = 220_000;
+const DEEP_POOL_NODES = 10_500_000;
+const DEEP_ATTEMPT_NODES = 9_500_000;
+const DEEP_PROBE_NODES = 250_000;
 
 const engine = new Engine(buildTables());
 const IN = process.env.MAKEFUN_INPUT_DIR ?? '/input';
@@ -724,6 +781,43 @@ for (const id of readdirSync(IN).sort()) {
       if (sol !== null && sol.length < entry.moves.length) entry.moves = sol;
     }
   }
+}
+{
+  // Deep stage: a deterministic node pool funds long improvement searches in
+  // the ROT_X and inverse-ROT_X frames for the longest remaining solutions.
+  // Round-2 reachability maps (ITERATIONS-3.md, cycle 4) showed that the
+  // splits this engine had never reached — phase 1 of depth 13 with a short
+  // phase 2 — live in these frames; the ordinary alt-frame budgets die
+  // inside the depth-12 walk, so these attempts get budgets sized to
+  // complete the depth-13 enumeration. Probes there are granted a larger
+  // allowance: at depth 13 the phase-2 proof is the whole point of the
+  // attempt, and a depth-<=6 phase-2 tree is small.
+  let pool = DEEP_POOL_NODES;
+  engine.probeAllowance = DEEP_PROBE_NODES;
+  const targets = [...solved.keys()]
+    .filter((id) => (solved.get(id) as { moves: number[] }).moves.length >= 19)
+    .sort((a, b) => (solved.get(b) as { moves: number[] }).moves.length -
+      (solved.get(a) as { moves: number[] }).moves.length || (a < b ? -1 : 1));
+  for (const id of targets) {
+    const entry = solved.get(id) as { cube: Cubie; moves: number[] };
+    const frames: Array<[Cubie, number, (s: number[]) => number[]]> = [
+      [rotateCubie(entry.cube, ROT_X), 7,
+        (s) => unrotateMoves(s, ROT_X)],
+      [invertCubie(rotateCubie(entry.cube, ROT_X)), 8,
+        (s) => unrotateMoves(invertMoves(s), ROT_X)],
+    ];
+    for (const [fc, sd, unmap] of frames) {
+      if (pool <= 0) break;
+      const sol = frameAttempt(engine, fc, entry.moves,
+        Math.min(DEEP_ATTEMPT_NODES, pool), sd, unmap);
+      pool -= engine.nodes;
+      if (sol !== null && sol.length < entry.moves.length) {
+        entry.moves = sol;
+        break; // this cube improved; move to the next target
+      }
+    }
+  }
+  engine.probeAllowance = PROBE_NODES;
 }
 for (const [id, entry] of solved) {
   mkdirSync(join(OUT, id), { recursive: true });
