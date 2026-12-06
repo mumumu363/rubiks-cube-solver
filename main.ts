@@ -786,7 +786,7 @@ const SWEEP_ATTEMPT_NODES = 220_000;
 const DEEP_POOL_NODES = 3_200_000;
 const DEEP_ATTEMPT_NODES = 9_500_000;
 const DEEP_PROBE_NODES = 250_000;
-const DEEP14_POOL_NODES = 5_850_000;
+const DEEP14_POOL_NODES = 8_540_000;
 const DEEP14_ATTEMPT_NODES = 3_300_000;
 
 const engine = new Engine(buildTables());
@@ -954,6 +954,10 @@ for (const id of readdirSync(IN).sort()) {
     make: (c) => invertCubie(rotateCubie(c, ROT_X)), seed: 8,
     unmap: (s) => unrotateMoves(invertMoves(s), ROT_X), tag: 'irx',
   };
+  const FRAME_RZ14: FrameDef14 = {
+    make: (c) => rotateCubie(c, ROT_Z), seed: 5,
+    unmap: (s) => unrotateMoves(s, ROT_Z), tag: 'rz',
+  };
   const queue: Array<[string, FrameDef14]> = [];
   const queued = new Set<string>();
   const pushPair = (id: string, f: FrameDef14): void => {
@@ -1003,10 +1007,37 @@ for (const id of readdirSync(IN).sort()) {
   // (2,567,476 + 3,174,602), so the pool is 5.85M; on the final
   // set's fresh draw the same pool bounds the stage's worst case
   // exactly as the 3.5M pool did before.
+  // Round 7 (ITERATIONS-8.md, cycles 2-3) priced the last two
+  // unpriced frames — ROT_Z and inverse-ROT_Z at depth 14, all six
+  // rotations, every cube at 17+ — completing the depth-14 map in
+  // all five frames (288 pricing runs across rounds 5-7). The Z
+  // frames hold six more wins; exactly one sits inside the fundable
+  // line and is added to the proven section below:
+  //   i007 ROT_Z rotation 1:  18 via 14+4 at 2,688,756 nodes
+  // (FRAME_RZ14's seed 5 gives rotation (5 + 14) % 6 = 1, the priced
+  // argmin; a greedy extension of the same walk found no 17 within
+  // 15M nodes, so the attempt is a plain stop-at-first one.) The
+  // map's Z-frame remainder is priced in ITERATIONS-8.md and stays
+  // unfunded — i006 -> 15 in ROT_Z rotation 1 at 4,868,243 nodes
+  // (a two-move win, the most valuable single attempt ever priced
+  // here, but past the fundable line even as a replacement for
+  // i006's identity attempt), i003 -> 17 in ROT_Z rotation 3 at
+  // 6,979,323, i004 -> 16 in ROT_Z rotation 0 at 7,982,024 and
+  // -> 18 in inverse-ROT_Z rotation 4 at 6,651,830, i009 -> 18 in
+  // ROT_Z rotation 1 at 11,099,918. Pool sizing: the proven section
+  // now costs 8,430,840 nodes (2,567,482 + 3,174,602 + 2,688,756,
+  // as measured in production), so the pool is 8.54M — the same
+  // ~0.11M tail allowance as before; round 7's trim audit
+  // (ITERATIONS-8.md, cycle 4) found no lossless pool cut anywhere
+  // else to offset it.
   if (i006Len >= 18) runAttempt('i006', FRAME_ID14, i006Len - 2);
   if (solved.has('i008') &&
       (solved.get('i008') as { moves: number[] }).moves.length >= 18) {
     runAttempt('i008', FRAME_IRX14);
+  }
+  if (solved.has('i007') &&
+      (solved.get('i007') as { moves: number[] }).moves.length >= 19) {
+    runAttempt('i007', FRAME_RZ14);
   }
   for (const [id, f] of queue) runAttempt(id, f);
   engine.probeAllowance = PROBE_NODES;
