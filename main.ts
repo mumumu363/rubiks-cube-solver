@@ -303,6 +303,22 @@ const PROBE_NODES = 30_000;
 const MAIN_FRAME_NODES = 400_000;
 const ALT_FRAME_NODES = 250_000;
 
+const NATURAL_ORDER: number[] = [];
+for (let m = 0; m < 18; m++) NATURAL_ORDER.push(m);
+// Move iteration order with the faces cyclically rotated by k (powers in
+// natural order within each face). Different rotations make a budget cut
+// amputate a different tail of the phase-1 endpoint space, so the frames and
+// depths of one improve() call diversify which endpoints get probed instead
+// of re-walking the same lexicographic prefix.
+function rotatedOrder(k: number): number[] {
+  const order: number[] = [];
+  for (let i = 0; i < 6; i++) {
+    const f = (k + i) % 6;
+    order.push(f * 3, f * 3 + 1, f * 3 + 2);
+  }
+  return order;
+}
+
 class Engine {
   t: Tables;
   nodes = 0;
@@ -327,10 +343,14 @@ class Engine {
     );
   }
 
-  // Walk every phase-1 path of exactly `depth` moves that lands in G1, in
-  // lexicographic move order. `visit(path)` returning true stops the walk.
+  // Walk every phase-1 path of exactly `depth` moves that lands in G1,
+  // visiting moves in the order `moveOrder` gives. The path filters (no
+  // same-face neighbour, opposite faces in increasing face order) are
+  // properties of the path, not of the iteration order, so any order
+  // enumerates the same endpoint set — order only decides which endpoints a
+  // budget cut reaches first. `visit(path)` returning true stops the walk.
   walkPhase1(tw: number, fl: number, sl: number, depth: number,
-      visit: (path: number[]) => boolean): boolean {
+      moveOrder: number[], visit: (path: number[]) => boolean): boolean {
     const path: number[] = [];
     let stopped = false;
     const t = this.t;
@@ -343,7 +363,8 @@ class Engine {
       if (this.h1(tw, fl, sl) > rem) return;
       if (++this.nodes > this.cap) { this.overCap = true; return; }
       const twB = tw * 18, flB = fl * 18, slB = sl * 18;
-      for (let m = 0; m < 18; m++) {
+      for (let oi = 0; oi < 18; oi++) {
+        const m = moveOrder[oi];
         const face = (m / 3) | 0;
         if (face === prevFace) continue;
         if (prevFace >= 0 && opposite(face) === prevFace && face < prevFace) continue;
@@ -387,6 +408,23 @@ class Engine {
     return found;
   }
 
+  // Probe one phase-1 endpoint: its shortest phase-2 solution of length
+  // <= maxDepth, by iterative deepening from the heuristic bound, or null.
+  // The caller sets probeCap beforehand; probeOver marks an inconclusive
+  // probe (allowance spent), overCap aborts the whole search as usual.
+  // Deepening matters because the old exact-depth probe had to wander to
+  // exactly maxDepth even when the endpoint's true phase 2 was much shorter:
+  // iterative deepening stops at the true length, so most probes cost a
+  // fraction of the old ones and the budget reaches far more endpoints.
+  probePhase2(corn: number, edge: number, slp: number, maxDepth: number): number[] | null {
+    for (let d = this.h2(corn, edge, slp); d <= maxDepth; d++) {
+      const sol = this.solvePhase2(corn, edge, slp, d);
+      if (this.overCap || this.probeOver) return null;
+      if (sol !== null) return sol;
+    }
+    return null;
+  }
+
   // Shortest phase-2 solution for a G1 cubie, up to maxDepth, or null.
   bestPhase2(c: Cubie, maxDepth: number): number[] | null {
     this.probeCap = Number.POSITIVE_INFINITY;
@@ -410,7 +448,7 @@ class Engine {
     let best: number[] | null = null;
     this.nodes = 0; this.cap = FIRST_SOLVE_NODES; this.overCap = false;
     for (let d1 = h; d1 <= 14 && best === null; d1++) {
-      this.walkPhase1(tw, fl, sl, d1, (path) => {
+      this.walkPhase1(tw, fl, sl, d1, NATURAL_ORDER, (path) => {
         const c2 = { cp: c.cp.slice(), co: c.co.slice(), ep: c.ep.slice(), eo: c.eo.slice() };
         for (const m of path) applyMove(c2, m);
         const p2 = this.bestPhase2(c2, 20);
@@ -420,15 +458,18 @@ class Engine {
       if (this.overCap) break;
     }
     if (best === null) throw new Error('no solution found');
-    return best;
+    return simplifyMoves(best);
   }
 
   // Look for a strictly shorter total than `first`, spending at most `budget`
-  // nodes. Caps descend from best.length - 1; within a cap, phase-1 depth ascends
-  // and each fresh endpoint's phase 2 is probed once at exactly the remaining
-  // depth, so one bad endpoint cannot eat the pass. Returns `first` unchanged
-  // when nothing shorter turns up.
-  improve(c: Cubie, first: number[], budget: number): number[] {
+  // nodes. Caps descend from best.length - 1 (clamped below the incumbent as
+  // deepening probes shrink it); within a cap, phase-1 depth ascends and each
+  // fresh endpoint's phase 2 is probed with iterative deepening, so one bad
+  // endpoint cannot eat the pass. Returns `first` unchanged when nothing
+  // shorter turns up. (Cycle 6 tried three unified-DFS restructurings of
+  // this search; all failed or tied at 2.3x the wall time — see
+  // ITERATIONS-2.md — so this proven structure stands.)
+  improve(c: Cubie, first: number[], budget: number, seed = 0): number[] {
     const tw = twistOf(c.co), fl = flipOf(c.eo), sl = sliceOf(c.ep);
     const h = this.h1(tw, fl, sl);
     let best = first;
@@ -436,10 +477,16 @@ class Engine {
     const seen = new Map<number, number>();
     const c2: Cubie = { cp: new Array(8), co: new Array(8), ep: new Array(12), eo: new Array(12) };
     const scratch8 = new Array<number>(8), scratch4 = new Array<number>(4);
-    for (let cap = best.length - 1; cap >= h + 4 && !this.overCap; cap--) {
+    for (let cap0 = first.length - 1; cap0 >= h + 4 && !this.overCap; cap0--) {
+      // A deepening probe can land well under the cap, shrinking `best` by
+      // more than one; clamp the effective cap below the incumbent so probes
+      // only ever hunt for totals that would actually improve it.
+      const cap = Math.min(cap0, best.length - 1);
+      if (cap < h + 4) break;
       let improved = false;
       for (let d1 = h; d1 <= cap && !this.overCap && !improved; d1++) {
-        this.walkPhase1(tw, fl, sl, d1, (path) => {
+        const order = rotatedOrder((seed + d1) % 6);
+        this.walkPhase1(tw, fl, sl, d1, order, (path) => {
           for (let i = 0; i < 8; i++) { c2.cp[i] = c.cp[i]; c2.co[i] = c.co[i]; }
           for (let i = 0; i < 12; i++) { c2.ep[i] = c.ep[i]; c2.eo[i] = c.eo[i]; }
           for (const m of path) applyMove(c2, m);
@@ -454,12 +501,13 @@ class Engine {
           if (d1 + this.h2(corn, edge, slp) > cap) return false;
           this.probeCap = this.nodes + PROBE_NODES;
           this.probeOver = false;
-          const p2 = this.solvePhase2(corn, edge, slp, cap - d1);
+          const p2 = this.probePhase2(corn, edge, slp, cap - d1);
           this.probeCap = Number.POSITIVE_INFINITY;
           if (this.overCap) return true;
           if (!this.probeOver && p2 !== null) {
-            if (d1 + p2.length < best.length) { best = path.concat(p2); improved = true; }
-            return true;
+            const cand = simplifyMoves(path.concat(p2));
+            if (cand.length < best.length) { best = cand; improved = true; return true; }
+            return false; // endpoint solved, but not shorter: keep walking
           }
           this.probeOver = false;
           return false;
@@ -469,6 +517,45 @@ class Engine {
     }
     return best;
   }
+}
+
+// ------------------------------------------------------- solution shortening
+// Exact cube-algebra reductions on a finished move list. Adjacent moves on one
+// face merge by adding exponents mod 4 (a sum of 0 deletes both). Opposite
+// faces commute, so X^a Y X^b with Y opposite X collapses to Y X^(a+b mod 4),
+// or to Y alone when a+b = 0 mod 4: 3 tokens become 2 or 1. Neither phase's
+// search can produce these patterns internally (both forbid same-face
+// neighbours and fix one order for opposite faces), but they do appear across
+// the phase-1/phase-2 junction and after frame transforms, so a fixpoint pass
+// over the concatenated list is a pure win. Reductions preserve the cube state
+// exactly, so a simplified list solves iff the original did.
+function simplifyMoves(moves: number[]): number[] {
+  const arr = moves.slice();
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (let i = 0; i + 1 < arr.length && !changed; i++) {
+      const a = arr[i], b = arr[i + 1];
+      if ((a / 3 | 0) === (b / 3 | 0)) {
+        const sum = ((a % 3 + 1) + (b % 3 + 1)) % 4;
+        if (sum === 0) arr.splice(i, 2);
+        else arr.splice(i, 2, (a / 3 | 0) * 3 + (sum - 1));
+        changed = true;
+      }
+    }
+    if (changed) continue;
+    for (let i = 0; i + 2 < arr.length && !changed; i++) {
+      const a = arr[i], mid = arr[i + 1], b = arr[i + 2];
+      const fa = a / 3 | 0, fm = mid / 3 | 0;
+      if (fa === (b / 3 | 0) && fm === opposite(fa)) {
+        const sum = ((a % 3 + 1) + (b % 3 + 1)) % 4;
+        if (sum === 0) arr.splice(i, 3, mid);
+        else arr.splice(i, 3, mid, fa * 3 + (sum - 1));
+        changed = true;
+      }
+    }
+  }
+  return arr;
 }
 
 // ---------------------------------------------------------------------- frames
@@ -519,6 +606,7 @@ function buildRotation(rot: (v: Vec) => Vec): Rotation {
 const ROT_X = buildRotation(([x, y, z]) => [x, -z, y]);
 const ROT_Z = buildRotation(([x, y, z]) => [-y, x, z]);
 
+
 // Rotate the whole cube, then re-express it in the standard frame: the spun
 // facelet string's centres have moved with the cube, so every letter is relabelled
 // by the face whose centre now holds it. Without the relabelling the parsed state
@@ -553,30 +641,30 @@ function invertMoves(moves: number[]): number[] {
 }
 
 function solveCube(e: Engine, c: Cubie): number[] {
-  let best = e.improve(c, e.firstSolve(c), MAIN_FRAME_NODES);
-  if (best.length <= 18) return best;
+  let best = e.improve(c, e.firstSolve(c), MAIN_FRAME_NODES, 0);
+  if (best.length <= 15) return best;
   // The other frames only need to beat the incumbent, so their improvement search
   // is seeded with a placeholder of the incumbent's length; improve() only ever
   // returns a strictly shorter real solution, or the placeholder itself.
   const seed = new Array<number>(best.length);
   const attempts: Array<() => number[] | null> = [
     () => {
-      const s = e.improve(rotateCubie(c, ROT_X), seed, ALT_FRAME_NODES);
-      return s.length < best.length ? unrotateMoves(s, ROT_X) : null;
+      const s = e.improve(rotateCubie(c, ROT_X), seed, ALT_FRAME_NODES, 1);
+      return s.length < best.length ? simplifyMoves(unrotateMoves(s, ROT_X)) : null;
     },
     () => {
-      const s = e.improve(rotateCubie(c, ROT_Z), seed, ALT_FRAME_NODES);
-      return s.length < best.length ? unrotateMoves(s, ROT_Z) : null;
+      const s = e.improve(rotateCubie(c, ROT_Z), seed, ALT_FRAME_NODES, 2);
+      return s.length < best.length ? simplifyMoves(unrotateMoves(s, ROT_Z)) : null;
     },
     () => {
-      const s = e.improve(invertCubie(c), seed, ALT_FRAME_NODES);
-      return s.length < best.length ? invertMoves(s) : null;
+      const s = e.improve(invertCubie(c), seed, ALT_FRAME_NODES, 3);
+      return s.length < best.length ? simplifyMoves(invertMoves(s)) : null;
     },
   ];
   for (const run of attempts) {
     const sol = run();
     if (sol !== null) best = sol;
-    if (best.length <= 18) break;
+    if (best.length <= 15) break;
   }
   return best;
 }
@@ -587,12 +675,58 @@ for (let f = 0; f < 6; f++) {
   for (let p = 0; p < 3; p++) MOVE_NAME.push('URFDLB'[f] + ['', '2', "'"][p]);
 }
 
+// One improvement attempt on a transformed cube, seeded with a placeholder
+// of the incumbent's length (improve() only returns a strictly shorter real
+// solution, or the placeholder itself). Returns the unmapped solution when
+// it beats the incumbent, else null. Node use is read from e.nodes.
+function frameAttempt(e: Engine, frameCube: Cubie, best: number[], budget: number,
+    seed: number, unmap: (s: number[]) => number[]): number[] | null {
+  const seedArr = new Array<number>(best.length);
+  const s = e.improve(frameCube, seedArr, budget, seed);
+  return s.length < best.length ? simplifyMoves(unmap(s)) : null;
+}
+
+// Second-sweep pool: after every cube has its solveCube result, leftover
+// effort goes to the longest solutions, in frames solveCube never tries —
+// the inverse cube in the ROT_X / ROT_Z axes. Allocation is by a
+// deterministic node pool, longest solutions first.
+const SWEEP_POOL_NODES = 2_200_000;
+const SWEEP_ATTEMPT_NODES = 220_000;
+
 const engine = new Engine(buildTables());
 const IN = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+const solved = new Map<string, { cube: Cubie; moves: number[] }>();
 for (const id of readdirSync(IN).sort()) {
   const text = readFileSync(join(IN, id, 'cube.txt'), 'utf8').trim();
-  const moves = solveCube(engine, parseFacelets(text));
+  const cube = parseFacelets(text);
+  solved.set(id, { cube, moves: simplifyMoves(solveCube(engine, cube)) });
+}
+{
+  let pool = SWEEP_POOL_NODES;
+  const targets = [...solved.keys()]
+    .filter((id) => (solved.get(id) as { moves: number[] }).moves.length >= 18)
+    .sort((a, b) => (solved.get(b) as { moves: number[] }).moves.length -
+      (solved.get(a) as { moves: number[] }).moves.length || (a < b ? -1 : 1));
+  for (const id of targets) {
+    const entry = solved.get(id) as { cube: Cubie; moves: number[] };
+    const frames: Array<[Cubie, number, (s: number[]) => number[]]> = [
+      [invertCubie(rotateCubie(entry.cube, ROT_X)), 4,
+        (s) => unrotateMoves(invertMoves(s), ROT_X)],
+      [invertCubie(rotateCubie(entry.cube, ROT_Z)), 5,
+        (s) => unrotateMoves(invertMoves(s), ROT_Z)],
+    ];
+    for (const [fc, sd, unmap] of frames) {
+      if (pool <= 0 || entry.moves.length < 18) break;
+      const sol = frameAttempt(engine, fc, entry.moves,
+        Math.min(SWEEP_ATTEMPT_NODES, pool), sd, unmap);
+      pool -= engine.nodes;
+      if (sol !== null && sol.length < entry.moves.length) entry.moves = sol;
+    }
+  }
+}
+for (const [id, entry] of solved) {
   mkdirSync(join(OUT, id), { recursive: true });
-  writeFileSync(join(OUT, id, 'solution.txt'), moves.map((m) => MOVE_NAME[m]).join(' ') + '\n');
+  writeFileSync(join(OUT, id, 'solution.txt'),
+    entry.moves.map((m) => MOVE_NAME[m]).join(' ') + '\n');
 }
