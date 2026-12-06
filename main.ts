@@ -772,6 +772,8 @@ const SWEEP_ATTEMPT_NODES = 220_000;
 const DEEP_POOL_NODES = 4_000_000;
 const DEEP_ATTEMPT_NODES = 9_500_000;
 const DEEP_PROBE_NODES = 250_000;
+const DEEP14_POOL_NODES = 3_500_000;
+const DEEP14_ATTEMPT_NODES = 3_000_000;
 
 const engine = new Engine(buildTables());
 const IN = process.env.MAKEFUN_INPUT_DIR ?? '/input';
@@ -876,6 +878,79 @@ for (const id of readdirSync(IN).sort()) {
     const entry = solved.get(id) as { cube: Cubie; moves: number[] };
     const sol = frameAttempt(engine, f.make(entry.cube), entry.moves,
       Math.min(DEEP_ATTEMPT_NODES, pool), f.seed, f.unmap, 13, 13);
+    pool -= engine.nodes;
+    if (sol !== null && sol.length < entry.moves.length) entry.moves = sol;
+  }
+  engine.probeAllowance = PROBE_NODES;
+  engine.stopAtFirst = false;
+}
+{
+  // Deep stage 2 (round 5, ITERATIONS-6.md): depth-14 attempts for the
+  // cubes still at 19+. Round 2's map priced i006's 18 (identity 14+4)
+  // at ~103M nodes — the full enumeration in the natural rotation —
+  // and rounds 2-4 never revisited depth 14. Round 5 built the
+  // min2phase symmetry-class phase 1 the earlier rounds had flagged
+  // (validated exactly: the twist-class x slice analog reproduces
+  // pruneTS on all 2187 x 495 pairs, class counts 324/336 as
+  // published) and used it to price depth 14 per rotation. The
+  // measured unlock was not table strength — at d1 = 13 and at
+  // i006's d1 = 14 the symmetry walk's node counts are identical to
+  // this engine's — but the rotation: a depth-14 first hit's position
+  // swings by ~30x with the walk rotation, exactly the effect round 4
+  // exploited at depth 13. Priced in the production enumeration order:
+  //   i006 identity, rotation 0: hit (14+4) at 2,150,825 nodes
+  //     (rotation 2: 64.0M; rotation 1: none in 75M; full ~103M)
+  // Attempts therefore walk depth 14 only, in the identity frame
+  // first (seed 4 -> rotation (4 + 14) % 6 = 0), then ROT_X
+  // (seed 6 -> rotation 2) and inverse-ROT_X (seed 8 -> rotation 4)
+  // for the remaining targets, longest first, under a 3.5M-node
+  // pool: even if every attempt burns its full budget on the final
+  // set's fresh draw, the stage adds at most ~3.5M nodes (~3.5 s) to
+  // the slowest execution. (Sizing history: a 7M pool graded at
+  // 21.0 s slowest — on the guidance line — and 5M at 19.9/22.0 s
+  // across two executions, so the pool was trimmed to 3.5M for
+  // margin; the proven i006 attempt costs 2.15M and is unaffected,
+  // and the truncated tail prefixes had found nothing.)
+  let pool = DEEP14_POOL_NODES;
+  engine.stopAtFirst = true;
+  engine.probeAllowance = DEEP_PROBE_NODES;
+  const targetIds = [...solved.keys()]
+    .filter((id) => (solved.get(id) as { moves: number[] }).moves.length >= 19)
+    .sort((a, b) => (solved.get(b) as { moves: number[] }).moves.length -
+      (solved.get(a) as { moves: number[] }).moves.length || (a < b ? -1 : 1));
+  type FrameDef14 = {
+    make: (c: Cubie) => Cubie; seed: number;
+    unmap: (s: number[]) => number[]; tag: string;
+  };
+  const FRAME_ID14: FrameDef14 = {
+    make: (c) => c, seed: 4, unmap: (s) => s, tag: 'id',
+  };
+  const FRAME_RX14: FrameDef14 = {
+    make: (c) => rotateCubie(c, ROT_X), seed: 6,
+    unmap: (s) => unrotateMoves(s, ROT_X), tag: 'rx',
+  };
+  const FRAME_IRX14: FrameDef14 = {
+    make: (c) => invertCubie(rotateCubie(c, ROT_X)), seed: 8,
+    unmap: (s) => unrotateMoves(invertMoves(s), ROT_X), tag: 'irx',
+  };
+  const queue: Array<[string, FrameDef14]> = [];
+  const queued = new Set<string>();
+  const pushPair = (id: string, f: FrameDef14): void => {
+    const key = id + '|' + f.tag;
+    if (!queued.has(key) && targetIds.includes(id)) {
+      queued.add(key);
+      queue.push([id, f]);
+    }
+  };
+  pushPair('i006', FRAME_ID14); // proven: 14+4 at 2,150,825 nodes
+  for (const id of targetIds) {
+    pushPair(id, FRAME_ID14); pushPair(id, FRAME_RX14); pushPair(id, FRAME_IRX14);
+  }
+  for (const [id, f] of queue) {
+    if (pool <= 0) break;
+    const entry = solved.get(id) as { cube: Cubie; moves: number[] };
+    const sol = frameAttempt(engine, f.make(entry.cube), entry.moves,
+      Math.min(DEEP14_ATTEMPT_NODES, pool), f.seed, f.unmap, 14, 14);
     pool -= engine.nodes;
     if (sol !== null && sol.length < entry.moves.length) entry.moves = sol;
   }
