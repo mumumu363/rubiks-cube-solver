@@ -349,6 +349,27 @@ function rotatedOrder(k: number): number[] {
   return order;
 }
 
+// For each rotation and each previous face, the moves of that rotation's
+// order that the path filters allow next (no same-face neighbour;
+// opposite faces in increasing face order). Pre-filtering the order
+// changes nothing about which children a walk visits or in which order —
+// the filters are properties of the path — it only skips re-checking the
+// two face rules for every candidate at every node.
+const FILTERED_ORDERS: number[][][] = [];
+for (let r = 0; r < 6; r++) {
+  const ord = rotatedOrder(r);
+  const byPrev: number[][] = [];
+  for (let p = -1; p < 6; p++) {
+    byPrev.push(ord.filter((m) => {
+      const face = (m / 3) | 0;
+      if (face === p) return false;
+      if (p >= 0 && opposite(face) === p && face < p) return false;
+      return true;
+    }));
+  }
+  FILTERED_ORDERS.push(byPrev);
+}
+
 class Engine {
   t: Tables;
   nodes = 0;
@@ -357,6 +378,7 @@ class Engine {
   probeCap = Number.POSITIVE_INFINITY; // per-endpoint node allowance inside improve()
   probeOver = false;
   probeAllowance = PROBE_NODES;        // nodes granted to one endpoint's probe
+  stopAtFirst = false;                 // improvement calls return at their first improvement
 
   constructor(t: Tables) { this.t = t; }
 
@@ -381,7 +403,7 @@ class Engine {
   // enumerates the same endpoint set — order only decides which endpoints a
   // budget cut reaches first. `visit(path)` returning true stops the walk.
   walkPhase1(tw: number, fl: number, sl: number, depth: number,
-      moveOrder: number[], visit: (path: number[]) => boolean): boolean {
+      rotation: number, visit: (path: number[]) => boolean): boolean {
     const path: number[] = [];
     let stopped = false;
     const t = this.t;
@@ -401,11 +423,10 @@ class Engine {
       const tsBase = (tw * 495 + sl) * 18, fsBase = (fl * 495 + sl) * 18;
       const tfBase = (tw * 2048 + fl) * 18;
       const lim = rem - 1;
-      for (let oi = 0; oi < 18; oi++) {
-        const m = moveOrder[oi];
+      const cand = FILTERED_ORDERS[rotation][prevFace + 1];
+      for (let oi = 0; oi < cand.length; oi++) {
+        const m = cand[oi];
         const face = (m / 3) | 0;
-        if (face === prevFace) continue;
-        if (prevFace >= 0 && opposite(face) === prevFace && face < prevFace) continue;
         const tsC = pTSM[tsBase + m];
         if (tsC > lim) continue;
         const fsC = pFSM[fsBase + m];
@@ -502,7 +523,7 @@ class Engine {
     let best: number[] | null = null;
     this.nodes = 0; this.cap = FIRST_SOLVE_NODES; this.overCap = false;
     for (let d1 = h; d1 <= 14 && best === null; d1++) {
-      this.walkPhase1(tw, fl, sl, d1, NATURAL_ORDER, (path) => {
+      this.walkPhase1(tw, fl, sl, d1, 0, (path) => {
         const c2 = { cp: c.cp.slice(), co: c.co.slice(), ep: c.ep.slice(), eo: c.eo.slice() };
         for (const m of path) applyMove(c2, m);
         const p2 = this.bestPhase2(c2, 20);
@@ -523,7 +544,8 @@ class Engine {
   // shorter turns up. (Cycle 6 tried three unified-DFS restructurings of
   // this search; all failed or tied at 2.3x the wall time — see
   // ITERATIONS-2.md — so this proven structure stands.)
-  improve(c: Cubie, first: number[], budget: number, seed = 0): number[] {
+  improve(c: Cubie, first: number[], budget: number, seed = 0, minD1 = 0,
+      maxD1 = Number.POSITIVE_INFINITY): number[] {
     const tw = twistOf(c.co), fl = flipOf(c.eo), sl = sliceOf(c.ep);
     const h = this.h1(tw, fl, sl);
     let best = first;
@@ -538,9 +560,8 @@ class Engine {
       const cap = Math.min(cap0, best.length - 1);
       if (cap < h + 4) break;
       let improved = false;
-      for (let d1 = h; d1 <= cap && !this.overCap && !improved; d1++) {
-        const order = rotatedOrder((seed + d1) % 6);
-        this.walkPhase1(tw, fl, sl, d1, order, (path) => {
+      for (let d1 = Math.max(h, minD1); d1 <= Math.min(cap, maxD1) && !this.overCap && !improved; d1++) {
+        this.walkPhase1(tw, fl, sl, d1, (seed + d1) % 6, (path) => {
           for (let i = 0; i < 8; i++) { c2.cp[i] = c.cp[i]; c2.co[i] = c.co[i]; }
           for (let i = 0; i < 12; i++) { c2.ep[i] = c.ep[i]; c2.eo[i] = c.eo[i]; }
           for (const m of path) applyMove(c2, m);
@@ -568,6 +589,7 @@ class Engine {
         });
       }
       if (!improved) break; // nothing of length <= cap exists in the explored space
+      if (this.stopAtFirst) return best; // stage attempts bank the first improvement
     }
     return best;
   }
@@ -734,9 +756,10 @@ for (let f = 0; f < 6; f++) {
 // solution, or the placeholder itself). Returns the unmapped solution when
 // it beats the incumbent, else null. Node use is read from e.nodes.
 function frameAttempt(e: Engine, frameCube: Cubie, best: number[], budget: number,
-    seed: number, unmap: (s: number[]) => number[]): number[] | null {
+    seed: number, unmap: (s: number[]) => number[], minD1 = 0,
+    maxD1 = Number.POSITIVE_INFINITY): number[] | null {
   const seedArr = new Array<number>(best.length);
-  const s = e.improve(frameCube, seedArr, budget, seed);
+  const s = e.improve(frameCube, seedArr, budget, seed, minD1, maxD1);
   return s.length < best.length ? simplifyMoves(unmap(s)) : null;
 }
 
@@ -744,9 +767,9 @@ function frameAttempt(e: Engine, frameCube: Cubie, best: number[], budget: numbe
 // effort goes to the longest solutions, in frames solveCube never tries —
 // the inverse cube in the ROT_X / ROT_Z axes. Allocation is by a
 // deterministic node pool, longest solutions first.
-const SWEEP_POOL_NODES = 2_200_000;
+const SWEEP_POOL_NODES = 750_000;
 const SWEEP_ATTEMPT_NODES = 220_000;
-const DEEP_POOL_NODES = 10_500_000;
+const DEEP_POOL_NODES = 14_000_000;
 const DEEP_ATTEMPT_NODES = 9_500_000;
 const DEEP_PROBE_NODES = 250_000;
 
@@ -760,6 +783,7 @@ for (const id of readdirSync(IN).sort()) {
   solved.set(id, { cube, moves: simplifyMoves(solveCube(engine, cube)) });
 }
 {
+  engine.stopAtFirst = true;
   let pool = SWEEP_POOL_NODES;
   const targets = [...solved.keys()]
     .filter((id) => (solved.get(id) as { moves: number[] }).moves.length >= 18)
@@ -781,43 +805,67 @@ for (const id of readdirSync(IN).sort()) {
       if (sol !== null && sol.length < entry.moves.length) entry.moves = sol;
     }
   }
+  engine.stopAtFirst = false;
 }
 {
-  // Deep stage: a deterministic node pool funds long improvement searches in
-  // the ROT_X and inverse-ROT_X frames for the longest remaining solutions.
-  // Round-2 reachability maps (ITERATIONS-3.md, cycle 4) showed that the
-  // splits this engine had never reached — phase 1 of depth 13 with a short
-  // phase 2 — live in these frames; the ordinary alt-frame budgets die
-  // inside the depth-12 walk, so these attempts get budgets sized to
-  // complete the depth-13 enumeration. Probes there are granted a larger
-  // allowance: at depth 13 the phase-2 proof is the whole point of the
-  // attempt, and a depth-<=6 phase-2 tree is small.
+  // Deep stage: a deterministic node pool funds depth-13 improvement
+  // attempts in the ROT_X and inverse-ROT_X frames for the longest
+  // remaining solutions. Round 2's reachability map (ITERATIONS-3.md,
+  // cycle 4) showed the splits this engine had never reached — phase 1
+  // of depth exactly 13 with a short phase 2 — live in these frames,
+  // and round 3 measured the first-hit position of every productive
+  // attempt in this enumeration order (ITERATIONS-4.md, cycle 3).
+  // Attempts therefore walk depth 13 only (depths <= 12 are the ordinary
+  // pipeline's territory, and depth 14 is unaffordable), stop at their
+  // first improvement, and run in measured-value order: the attempts
+  // the map proved productive come first, then every remaining
+  // (target, frame) pair in longest-first order until the pool is gone.
+  // Probes are granted a larger allowance here: at depth 13 the phase-2
+  // proof is the whole point of the attempt, and a depth-<=6 phase-2
+  // tree is small.
   let pool = DEEP_POOL_NODES;
+  engine.stopAtFirst = true;
   engine.probeAllowance = DEEP_PROBE_NODES;
-  const targets = [...solved.keys()]
+  const targetIds = [...solved.keys()]
     .filter((id) => (solved.get(id) as { moves: number[] }).moves.length >= 19)
     .sort((a, b) => (solved.get(b) as { moves: number[] }).moves.length -
       (solved.get(a) as { moves: number[] }).moves.length || (a < b ? -1 : 1));
-  for (const id of targets) {
-    const entry = solved.get(id) as { cube: Cubie; moves: number[] };
-    const frames: Array<[Cubie, number, (s: number[]) => number[]]> = [
-      [rotateCubie(entry.cube, ROT_X), 7,
-        (s) => unrotateMoves(s, ROT_X)],
-      [invertCubie(rotateCubie(entry.cube, ROT_X)), 8,
-        (s) => unrotateMoves(invertMoves(s), ROT_X)],
-    ];
-    for (const [fc, sd, unmap] of frames) {
-      if (pool <= 0) break;
-      const sol = frameAttempt(engine, fc, entry.moves,
-        Math.min(DEEP_ATTEMPT_NODES, pool), sd, unmap);
-      pool -= engine.nodes;
-      if (sol !== null && sol.length < entry.moves.length) {
-        entry.moves = sol;
-        break; // this cube improved; move to the next target
-      }
+  type FrameDef = {
+    make: (c: Cubie) => Cubie; seed: number;
+    unmap: (s: number[]) => number[]; tag: string;
+  };
+  const FRAME_RX: FrameDef = {
+    make: (c) => rotateCubie(c, ROT_X), seed: 7,
+    unmap: (s) => unrotateMoves(s, ROT_X), tag: 'rx',
+  };
+  const FRAME_IRX: FrameDef = {
+    make: (c) => invertCubie(rotateCubie(c, ROT_X)), seed: 8,
+    unmap: (s) => unrotateMoves(invertMoves(s), ROT_X), tag: 'irx',
+  };
+  const queue: Array<[string, FrameDef]> = [];
+  const queued = new Set<string>();
+  const pushPair = (id: string, f: FrameDef): void => {
+    const key = id + '|' + f.tag;
+    if (!queued.has(key) && targetIds.includes(id)) {
+      queued.add(key);
+      queue.push([id, f]);
     }
+  };
+  pushPair('i002', FRAME_RX);
+  pushPair('i003', FRAME_RX);
+  pushPair('i005', FRAME_IRX);
+  pushPair('i007', FRAME_RX);
+  for (const id of targetIds) { pushPair(id, FRAME_RX); pushPair(id, FRAME_IRX); }
+  for (const [id, f] of queue) {
+    if (pool <= 0) break;
+    const entry = solved.get(id) as { cube: Cubie; moves: number[] };
+    const sol = frameAttempt(engine, f.make(entry.cube), entry.moves,
+      Math.min(DEEP_ATTEMPT_NODES, pool), f.seed, f.unmap, 13, 13);
+    pool -= engine.nodes;
+    if (sol !== null && sol.length < entry.moves.length) entry.moves = sol;
   }
   engine.probeAllowance = PROBE_NODES;
+  engine.stopAtFirst = false;
 }
 for (const [id, entry] of solved) {
   mkdirSync(join(OUT, id), { recursive: true });
